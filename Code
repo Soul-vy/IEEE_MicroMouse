@@ -1,0 +1,614 @@
+#include <Arduino.h>
+#include <Wire.h>
+#include "I2Cdev.h"
+#include "MPU6050_6Axis_MotionApps20.h"
+#include <ESP32Encoder.h>
+// ---------------------- PINS ----------------------
+const int LEFT_IN1_PIN   = 4;   // Left motor IN1 (direction)
+const int LEFT_IN2_PIN   = 16;   // Left motor IN2
+const int LEFT_EN_PIN    = 18;  // Left motor ENA (PWM)
+
+const int RIGHT_IN1_PIN  = 5;  // Right motor IN1
+const int RIGHT_IN2_PIN  = 17;  // Right motor IN2
+const int RIGHT_EN_PIN   = 19;  // Right motor ENB (PWM)
+
+const int ENC_L_PIN_A      = 33;  // Encoder left cA (interrupt)
+const int ENC_L_PIN_B      = 32;  // Encoder left cB (interrupt)
+const int ENC_R_PIN_A     = 13;  // Encoder right cA (interrupt)
+const int ENC_R_PIN_B     = 14;  // Encoder right cB (interrupt)
+
+const int IR_LEFT_PIN    = 27;  // analog (ADC1)
+const int IR_CENTER_PIN  = 26;  // analog (ADC1 VP)
+const int IR_RIGHT_PIN   = 25;  // analog (ADC1 VN)
+
+const int SDA_PIN = 21; // I2C SDA
+const int SCL_PIN = 22; // I2C SCL
+
+// ---------------------- PWM (ESP32 LEDC) ----------------------
+const int LEFT_PWM_CHANNEL  = 0;
+const int RIGHT_PWM_CHANNEL = 1;
+const int PWM_FREQ = 500;
+const int PWM_RESOLUTION = 8; // 0..255
+
+// ---------------------- MAZE NAV ----------------------
+#define MAZE_SIZE 16
+#define goalX 7
+#define goalY 7
+
+int mazeMap[MAZE_SIZE][MAZE_SIZE];
+bool wallsArr[MAZE_SIZE][MAZE_SIZE][4]; // 0=N,1=E,2=S,3=W
+int robotX = 0, robotY = 0;
+int robotDir = 0; // 0=N,1=E,2=S,3=W
+int dx[4] = {0, 1, 0, -1};
+int dy[4] = {1, 0, -1, 0};
+
+// ---------------------- ROBOT GEOMETRY & ENC ----------------------
+const float WHEEL_DIAM_MM = 44.0f; 
+const int   PPR = 8300;              // pulses per revolution (single channel)
+const float CELL_SIZE_MM = 180.0f; // side length of a maze cell
+
+const float WHEEL_CIRCUM_MM = PI * WHEEL_DIAM_MM;
+float distancePerPulse = 0.0f;
+long stepsPerCell = 0;
+
+// ---------------------- PID HEADING ----------------------
+float Kp_heading = 10.0f;
+float Ki_heading = 0.01f;
+float Kd_heading = 0.8f;
+float ENC_SCALE  = 20.0f;
+float Kp_enc_balance = 0.5f;
+
+int baseSpeed = 180; // 0..255 
+int minSpeed = 100;
+
+const float DECEL_ZONE = 0.18f; // last % of pulses to decelerate
+
+// ---------------------- TURN ----------------------
+float turnKp = 3.0f;
+float turnToleranceDeg = 0.5f;
+
+// ---------------------- MPU6050 DMP ----------------------
+#define OUTPUT_READABLE_YAWPITCHROLL
+MPU6050 mpu;
+int const INTERRUPT_PIN = 2;  // Define the interruption #0 pin
+bool blinkState;
+
+//---MPU6050 Control/Status Variables---
+bool DMPReady = false;  
+uint8_t MPUIntStatus;   
+uint8_t devStatus;
+uint16_t packetSize;    
+uint8_t FIFOBuffer[64]; 
+
+Quaternion q;           
+VectorInt16 aa;         
+VectorInt16 gy;         
+VectorInt16 aaReal;     
+VectorInt16 aaWorld;    
+VectorFloat gravity;    
+float euler[3];         
+float ypr[3];
+
+
+volatile float yawLastDeg = 0.0f; 
+float yawOffsetDeg = 0.0f; 
+float curRaw = 0.0f;
+
+//-Packet structure for InvenSense teapot demo-
+unsigned char teapotPacket[14] = { '$', 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0x00, 0x00, '\r', '\n' };
+
+//------Interrupt detection routine------
+volatile bool MPUInterrupt = false;     // Indicates whether MPU6050 interrupt pin has gone high
+void DMPDataReady() {
+  MPUInterrupt = true;
+}
+
+// ---------------------- ENCODERS ----------------------
+ESP32Encoder rEncoder;
+ESP32Encoder lEncoder;
+
+volatile unsigned long lastEncLmicros = 0;
+volatile unsigned long lastEncRmicros = 0;
+
+void resetEncoders(){
+  lEncoder.clearCount();
+  rEncoder.clearCount(); 
+}
+void readEncoders(long *L, long *R) {
+  *L = lEncoder.getCount(); 
+  *R = rEncoder.getCount();
+}
+void attachEncoders(){
+  lEncoder.attachFullQuad(ENC_L_PIN_A,ENC_L_PIN_B);
+  rEncoder.attachFullQuad(ENC_R_PIN_A,ENC_R_PIN_B);
+}
+
+
+
+// ---------------------- MOTOR (L298) HELPERS ----------------------
+void setMotorL(int speedSigned) {
+  if (speedSigned >= 0) {
+    digitalWrite(LEFT_IN1_PIN, HIGH);
+    digitalWrite(LEFT_IN2_PIN, LOW);
+    ledcWrite(LEFT_PWM_CHANNEL,speedSigned);
+  }
+  else{
+    digitalWrite(LEFT_IN1_PIN, LOW);
+    digitalWrite(LEFT_IN2_PIN, HIGH);
+    ledcWrite(LEFT_PWM_CHANNEL, -speedSigned);
+  }
+}
+
+void setMotorR(int speedSigned){
+  if (speedSigned >= 0) {
+    digitalWrite(RIGHT_IN1_PIN, HIGH);
+    digitalWrite(RIGHT_IN2_PIN, LOW);
+    ledcWrite(RIGHT_PWM_CHANNEL,speedSigned);
+  }
+  else{
+    digitalWrite(RIGHT_IN1_PIN, LOW);
+    digitalWrite(RIGHT_IN2_PIN, HIGH);
+    ledcWrite(RIGHT_PWM_CHANNEL,-speedSigned);
+  }
+}
+void brakeMotors(){
+  digitalWrite(LEFT_IN1_PIN, HIGH);
+  digitalWrite(LEFT_IN2_PIN, HIGH);
+
+  digitalWrite(RIGHT_IN1_PIN, HIGH);
+  digitalWrite(RIGHT_IN2_PIN, HIGH);
+
+  ledcWrite(LEFT_PWM_CHANNEL, 0);
+  ledcWrite(RIGHT_PWM_CHANNEL, 0);
+}
+
+void setMotors(int leftSigned, int rightSigned) {
+  setMotorL(leftSigned);
+  setMotorR(rightSigned);
+}
+
+void stopMotors() {
+  brakeMotors();
+}
+
+
+
+// ---------------------- MPU6050 DMP ----------------------
+
+
+bool readMpu() {
+  if (!DMPReady)
+    return false; // Stop the program if DMP programming fails.
+    
+  //--Read a packet from FIFO--
+  if (mpu.dmpGetCurrentFIFOPacket(FIFOBuffer)) { // Get the Latest packet 
+    #ifdef OUTPUT_READABLE_YAWPITCHROLL
+      //--Display Euler angles in degrees--
+      mpu.dmpGetQuaternion(&q, FIFOBuffer);
+      mpu.dmpGetGravity(&gravity, &q);
+      mpu.dmpGetYawPitchRoll(ypr, &q, &gravity);
+      yawLastDeg = ypr[0] * 180/M_PI;
+    #endif
+    return true;
+  }
+}
+
+float normalizeDeg(float a) {
+  
+  while (a >= 180.0f)
+    a -= 360.0f;
+  while (a < -180.0f)
+    a += 360.0f;
+
+  return a;
+}
+
+float getYawDeg()
+{
+  readMpu();
+  return normalizeDeg(yawLastDeg - yawOffsetDeg);
+}
+
+void setOffset()
+{
+    float sum = 0; 
+  int n = 0; 
+  unsigned long t0 = millis();
+
+  while (millis() - t0 < 10000) {   
+    if (readMpu()) {              
+      sum += yawLastDeg;          
+      n++;                        
+    }
+    delay(5); 
+  }
+
+  if (n > 0) 
+    yawOffsetDeg = sum / n;       
+  else 
+    yawOffsetDeg = yawLastDeg;    
+}
+
+
+// ---------------------- SENSING (IR) ----------------------
+
+void senseWallsFromIR() {
+  int rawL = !digitalRead(IR_LEFT_PIN);
+  int rawC = !digitalRead(IR_CENTER_PIN);
+  int rawR = !digitalRead(IR_RIGHT_PIN);
+
+  bool leftWall = rawL;
+  bool centerWall = rawC;
+  bool rightWall = rawR;
+
+  int dirForward = robotDir;
+  int dirLeft = (robotDir + 3) % 4;
+  int dirRight = (robotDir + 1) % 4;
+
+  wallsArr[robotX][robotY][dirForward] = centerWall;
+  wallsArr[robotX][robotY][dirLeft]    = leftWall;
+  wallsArr[robotX][robotY][dirRight]   = rightWall;
+
+  if (centerWall) {
+    int nx = robotX + dx[dirForward], ny = robotY + dy[dirForward];
+    if (nx>=0 && nx<MAZE_SIZE && ny>=0 && ny<MAZE_SIZE) wallsArr[nx][ny][(dirForward+2)%4] = true;
+  }
+  if (leftWall) {
+    int nx = robotX + dx[dirLeft], ny = robotY + dy[dirLeft];
+    if (nx>=0 && nx<MAZE_SIZE && ny>=0 && ny<MAZE_SIZE) wallsArr[nx][ny][(dirLeft+2)%4] = true;
+  }
+  if (rightWall) {
+    int nx = robotX + dx[dirRight], ny = robotY + dy[dirRight];
+    if (nx>=0 && nx<MAZE_SIZE && ny>=0 && ny<MAZE_SIZE) wallsArr[nx][ny][(dirRight+2)%4] = true;
+  }
+
+}
+
+// ---------------------- NAV (Flood-Fill) ----------------------
+void floodFill(int gx, int gy) {
+
+  for (int x=0;x<MAZE_SIZE;x++)
+    for (int y=0;y<MAZE_SIZE;y++)
+      mazeMap[x][y] = 9999;
+
+  mazeMap[gx][gy] = 0;
+  bool updated = true;
+
+  while (updated) {
+
+    updated = false;
+
+    for (int x=0;x<MAZE_SIZE;x++) 
+      for (int y=0;y<MAZE_SIZE;y++) {
+
+        if (mazeMap[x][y] == 9999)
+          continue;
+
+        int v = mazeMap[x][y];
+
+        for (int d=0; d<4; d++) {
+          int nx = x + dx[d], ny = y + dy[d];
+
+          if (nx<0||nx>=MAZE_SIZE||ny<0||ny>=MAZE_SIZE)
+            continue;
+
+          if (wallsArr[x][y][d])
+            continue;
+
+          if (mazeMap[nx][ny] > v + 1){
+            mazeMap[nx][ny] = v + 1;
+            updated = true;
+          }
+      }
+    }
+  }
+}
+
+int chooseBestDir(int x, int y, int curDir) {
+
+  int best=-1;
+  int minVal=9999;
+
+  for (int d=0; d<4; d++) {
+    int nx=x+dx[d], ny=y+dy[d];
+    
+    if (nx<0||nx>=MAZE_SIZE||ny<0||ny>=MAZE_SIZE)
+      continue;
+
+    if (wallsArr[x][y][d])
+      continue;
+
+    int v = mazeMap[nx][ny];
+
+    if (v < minVal){
+      minVal = v;
+      best = d;
+    }
+    else if (v == minVal) {
+      if (turnCost(curDir, d) < turnCost(curDir, best))
+        best = d;
+    }
+  }
+  return best;
+}
+// ---------------------- BEST ROTATING TIMES ----------------------
+int turnCost(int fromDir, int toDir) {
+  int diff = abs(fromDir - toDir);
+  if (diff == 3)
+  diff = 1;
+
+  return diff;
+}
+
+// ---------------------- MOVEMENT PRIMITIVES (PID heading) ----------------------
+
+// rotate in place by angleDeg (positive clockwise) using DMP with P-control
+bool rotateByDegPID(float angleDeg) {
+  float startYaw = getYawDeg();
+  float targetYaw = normalizeDeg(startYaw + angleDeg);
+  float tempCurRaw = startYaw;
+
+  while (true) {
+    tempCurRaw = getYawDeg();
+    float remaining = normalizeDeg(targetYaw - tempCurRaw);
+
+    if(abs(remaining) <= turnToleranceDeg)
+    break;
+
+    // P controller for turning speed
+    float turnCmd = turnKp * remaining;
+    turnCmd = constrain(turnCmd, -255.0f, 255.0f);
+
+    if(turnCmd < 50 && turnCmd > 0 )
+      turnCmd = 50;
+    else if (turnCmd > -50  && turnCmd < 0)
+      turnCmd = -50;
+    else if (turnCmd == 0)
+      turnCmd = 0;
+    
+
+    int leftCmd = (int)constrain(turnCmd, -255, 255);
+    int rightCmd = (int)constrain(-turnCmd, -255, 255);
+
+    setMotors(leftCmd, rightCmd);
+  }
+  curRaw = normalizeDeg(curRaw + angleDeg);
+  stopMotors();
+  delay(40);
+  return true;
+}
+
+// move forward one cell using heading PID & encoders
+bool moveForwardOneCellPID() {
+  resetEncoders();
+  float integral = 0.0f;
+  float prevError = 0.0f;
+  unsigned long lastMicros = micros();
+
+  while (true) {
+    long L, R; 
+    readEncoders(&L,&R);
+    long avg = (L + R) / 2;
+    if (avg >= stepsPerCell)
+      break;
+
+    unsigned long nowMicros = micros();
+    float dt = (nowMicros - lastMicros) / 1e6f; 
+
+    if (dt <= 0)
+      dt = 0.001f;
+
+    lastMicros = nowMicros;
+
+    float yaw = getYawDeg();
+    float error = normalizeDeg(curRaw - yaw); // الهدف = 0
+    integral += error * dt;
+
+    if (integral > 300)
+      integral = 300;
+    if (integral < -300)
+      integral = -300;
+
+    float derivative = (error - prevError) / dt;
+    prevError = error;
+
+    float pidOut = Kp_heading * error + Ki_heading * integral + Kd_heading * derivative;  
+
+    // --- Encoder balance ---
+    float encErr = (float)(L - R);
+    float encCorrection = Kp_enc_balance * (encErr / ENC_SCALE);  
+    encCorrection = constrain(encCorrection, -60, 60);
+
+    // --- Low speed before arrive ---
+    long remainingPulses = max(0L, stepsPerCell - avg);
+    int curBase = baseSpeed;
+    int decelThreshold = max(1, (int)round(DECEL_ZONE * stepsPerCell));
+
+    if (remainingPulses <= decelThreshold) {
+      float frac = (float)remainingPulses / (float)decelThreshold;
+      curBase = (int)max((float)minSpeed, (float)minSpeed + (baseSpeed - minSpeed) * frac);
+    }
+
+    // --- أوامر المحركات ---
+    int leftCmd  = (int)round(curBase + pidOut - encCorrection);
+    int rightCmd = (int)round(curBase - pidOut + encCorrection);
+
+    leftCmd  = constrain(leftCmd, -255, 255);
+    rightCmd = constrain(rightCmd, -255, 255);
+
+    setMotors(leftCmd, rightCmd);
+  }
+  stopMotors();
+  delay(40);
+  return true;
+}
+
+bool rotateToDirection(int newDir) {
+  int diff = newDir - robotDir;
+  if (diff == 3)
+    diff = -1;
+
+  if (diff == -3)
+    diff = 1;
+
+  if (diff == 0)
+    return true;
+
+  bool ok = true;
+
+  if (abs(diff) == 2)
+    ok = rotateByDegPID(180.0f*(diff>0?1:-1));
+  else if (diff == 1)
+    ok = rotateByDegPID(90.0f);
+  else if (diff == -1)
+    ok = rotateByDegPID(-90.0f);
+
+  if (ok)
+    robotDir = newDir;
+
+  return ok;
+}
+
+// ---------------------- HIGH-LEVEL NAV ----------------------
+void followMapToGoal(int gx, int gy) {
+  floodFill(gx, gy);
+  while (mazeMap[robotX][robotY] != 0) {
+    senseWallsFromIR();
+    floodFill(gx, gy);
+    int next = chooseBestDir(robotX, robotY, robotDir);
+
+    if (next < 0) {
+      //Serial.println(F("Trapped"));
+      return;
+    }
+
+    if (!rotateToDirection(next)) {
+      //Serial.println(F("rotate failed"));
+      return;
+    }
+
+    if (!moveForwardOneCellPID()) {
+      //Serial.println(F("move failed"));
+      return;
+    }
+    else{
+      delay(100);
+    }
+
+    robotX += dx[next];
+    robotY += dy[next];
+    robotDir = next;
+    delay(40);
+  }
+}
+
+// ---------------------- SETUP & LOOP ----------------------
+void setupPinsAndPWM() {
+  pinMode(LEFT_IN1_PIN, OUTPUT);
+  pinMode(LEFT_IN2_PIN, OUTPUT);
+
+  pinMode(RIGHT_IN1_PIN, OUTPUT);
+  pinMode(RIGHT_IN2_PIN, OUTPUT);
+
+  ledcSetup(LEFT_PWM_CHANNEL, PWM_FREQ, PWM_RESOLUTION);
+  ledcAttachPin(LEFT_EN_PIN, LEFT_PWM_CHANNEL);
+  ledcSetup(RIGHT_PWM_CHANNEL, PWM_FREQ, PWM_RESOLUTION);
+  ledcAttachPin(RIGHT_EN_PIN, RIGHT_PWM_CHANNEL);
+
+  pinMode(IR_LEFT_PIN, INPUT);
+  pinMode(IR_CENTER_PIN, INPUT);
+  pinMode(IR_RIGHT_PIN, INPUT);
+}
+void mpuSetup() {
+  #if I2CDEV_IMPLEMENTATION == I2CDEV_ARDUINO_WIRE
+    Wire.begin();
+    Wire.setClock(400000); // 400kHz I2C clock. Comment on this line if having compilation difficulties
+  #elif I2CDEV_IMPLEMENTATION == I2CDEV_BUILTIN_FASTWIRE
+    Fastwire::setup(400, true);
+  #endif
+
+    while (!Serial);
+
+  //--Initialize device--
+  mpu.initialize();
+  pinMode(INTERRUPT_PIN, INPUT);
+
+  //--Verify connection--
+  if(mpu.testConnection() == false){
+    while(true);
+  }
+  else {
+  }
+
+  //--Initializate and configure the DMP--/
+  devStatus = mpu.dmpInitialize();
+
+  /* Supply your gyro offsets here, scaled for min sensitivity */
+  mpu.setXGyroOffset(0);
+  mpu.setYGyroOffset(0);
+  mpu.setZGyroOffset(0);
+  mpu.setXAccelOffset(0);
+  mpu.setYAccelOffset(0);
+  mpu.setZAccelOffset(0);
+
+  //--Making sure it worked (returns 0 if so)--
+  if (devStatus == 0) {
+    mpu.CalibrateAccel(6);  // Calibration Time: generate offsets and calibrate our MPU6050
+    mpu.CalibrateGyro(6);
+    mpu.PrintActiveOffsets();
+    mpu.setDMPEnabled(true);
+
+    //--Enable Arduino interrupt detection--
+    attachInterrupt(digitalPinToInterrupt(INTERRUPT_PIN), DMPDataReady, RISING);
+    MPUIntStatus = mpu.getIntStatus();
+
+    //--Set the DMP Ready flag so the main loop() function knows it is okay to use it--
+    DMPReady = true;
+    packetSize = mpu.dmpGetFIFOPacketSize(); //Get expected DMP packet size for later comparison
+  } 
+  else {/*NO THING*/}
+}
+void setupEncoders(){
+  attachEncoders();
+  resetEncoders();
+
+}
+
+
+
+
+
+
+
+
+
+
+void setup() {
+  Serial.begin(115200);
+  
+  distancePerPulse = WHEEL_CIRCUM_MM / (float)PPR;
+  stepsPerCell = lround(CELL_SIZE_MM / distancePerPulse);
+
+  setupEncoders();
+  setupPinsAndPWM();
+  mpuSetup();
+
+  delay(100);
+
+  readMpu();
+  setOffset();
+
+  for (int x=0;x<MAZE_SIZE;x++)
+    for (int y=0;y<MAZE_SIZE;y++)
+      for (int d=0;d<4;d++)
+        wallsArr[x][y][d] = false;
+
+}
+void loop(){
+  followMapToGoal(goalX,goalY);
+}
+
+
+
+
+
